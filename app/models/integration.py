@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import ARRAY, DateTime, Enum, String, Text, func
+from sqlalchemy import ARRAY, DateTime, Enum, Index, String, Text, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -10,10 +10,22 @@ from app.db import Base
 
 class Integration(Base):
     __tablename__ = "integrations"
+    __table_args__ = (
+        # Webhooks are routed by workspace, so a workspace can belong to only one active integration.
+        Index(
+            "uq_integrations_active_external_account",
+            "provider",
+            "external_account_id",
+            unique=True,
+            postgresql_where=text("status = 'active'"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
     provider: Mapped[str] = mapped_column(String(50), nullable=False)
+    # The provider's own account ID (Slack team_id). NULL for providers without webhooks.
+    external_account_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     access_token: Mapped[str] = mapped_column(Text, nullable=False)
     refresh_token: Mapped[str | None] = mapped_column(Text, nullable=True)

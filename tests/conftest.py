@@ -1,8 +1,17 @@
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
+from cryptography.fernet import Fernet
+
+# Must run before app.config is imported. Integration tests truncate tables, so they
+# only ever use TEST_DATABASE_URL, never the DATABASE_URL a developer has configured.
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL or "postgresql://unused:unused@localhost:1/unused"
+os.environ["REDIS_URL"] = os.environ.get("TEST_REDIS_URL", "redis://localhost:1/0")
+os.environ["ENCRYPTION_KEY"] = Fernet.generate_key().decode()
 
 from app.auth.token_manager import encrypt_token
 from app.models import ConnectorJob, Integration
@@ -79,5 +88,5 @@ def mock_db():
 @pytest.fixture
 def mock_redis():
     with patch("app.auth.token_manager.redis_conn") as mock:
-        mock.set.return_value = True  # lock always acquired
+        mock.lock.return_value.acquire.return_value = True  # lock always acquired
         yield mock
