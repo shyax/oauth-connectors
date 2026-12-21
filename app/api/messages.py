@@ -1,3 +1,4 @@
+import hashlib
 import uuid
 from typing import Annotated
 
@@ -31,7 +32,9 @@ def send_message(
     if not integration.is_active():
         raise HTTPException(status_code=409, detail=f"Integration is {integration.status} — cannot send message")
 
-    idempotency_key = f"send_message:{body.integration_id}:{body.channel}:{hash(body.text)}"
+    # Not hash(): Python salts it per process, so workers would disagree on the key
+    text_digest = hashlib.sha256(body.text.encode()).hexdigest()
+    idempotency_key = f"send_message:{body.integration_id}:{body.channel}:{text_digest}"
 
     job_id = enqueue_once(
         job_fn=run_action_job,

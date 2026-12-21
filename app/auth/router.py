@@ -1,10 +1,12 @@
 import json
 import uuid
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import RedirectResponse
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.dependencies import TenantDep
 from app.auth.oauth_google import google_authorization_url, google_exchange_code
 from app.auth.oauth_slack import slack_authorization_url, slack_exchange_code
 from app.auth.token_manager import encrypt_token
@@ -30,20 +32,20 @@ def _consume_state(state: str) -> dict:
     return json.loads(raw)
 
 
-@router.get("/{provider}")
-def start_oauth(provider: str, tenant_id: str = Query(...)):
+@router.post("/{provider}")
+def start_oauth(provider: str, tenant_id: Annotated[uuid.UUID, TenantDep]):
     if provider not in ("google", "slack"):
         raise HTTPException(status_code=404, detail=f"Unknown provider: {provider}")
 
     state = str(uuid.uuid4())
-    _store_state(state, tenant_id, provider)
+    _store_state(state, str(tenant_id), provider)
 
     if provider == "google":
         url = google_authorization_url(state)
     else:
         url = slack_authorization_url(state)
 
-    return RedirectResponse(url)
+    return {"authorization_url": url}
 
 
 @router.get("/{provider}/callback")
@@ -70,17 +72,29 @@ def oauth_callback(
         log.error("oauth_exchange_failed", provider=provider, error=str(e))
         raise HTTPException(status_code=400, detail=f"OAuth exchange failed: {e}")
 
-    integration = Integration(
-        tenant_id=tenant_id,
-        provider=provider,
-        access_token=encrypt_token(token_data["access_token"]),
-        refresh_token=encrypt_token(token_data["refresh_token"]) if token_data.get("refresh_token") else None,
-        expires_at=token_data.get("expires_at"),
-        scopes=token_data.get("scopes", []),
-        status="active",
-    )
-    db.add(integration)
-    db.commit()
+    external_account_id = token_data.get("external_account_id")
+    integration = None
+    if external_account_id:
+        # Reconnecting the same workspace replaces its token instead of adding a second integration
+        integration = db.query(Integration).filter_by(
+            tenant_id=tenant_id, provider=provider, external_account_id=external_account_id, status="active"
+        ).first()
+    if integration is None:
+        integration = Integration(tenant_id=tenant_id, provider=provider, external_account_id=external_account_id)
+        db.add(integration)
+
+    integration.access_token = encrypt_token(token_data["access_token"])
+    integration.refresh_token = encrypt_token(token_data["refresh_token"]) if token_data.get("refresh_token") else None
+    integration.expires_at = token_data.get("expires_at")
+    integration.scopes = token_data.get("scopes", [])
+    integration.status = "active"
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        log.warning("integration_account_conflict", provider=provider, tenant_id=str(tenant_id))
+        raise HTTPException(status_code=409, detail="This workspace is already connected")
     db.refresh(integration)
 
     log.info("integration_created", provider=provider, integration_id=str(integration.id), tenant_id=str(tenant_id))

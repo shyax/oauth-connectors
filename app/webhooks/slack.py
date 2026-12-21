@@ -45,8 +45,7 @@ def _find_integration_for_team(team_id: str | None, db: Session) -> Integration 
         return None
     return (
         db.query(Integration)
-        .filter_by(provider="slack", status="active")
-        .filter(Integration.scopes.any())
+        .filter_by(provider="slack", status="active", external_account_id=team_id)
         .first()
     )
 

@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from cryptography.fernet import Fernet
+from redis.exceptions import LockNotOwnedError
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -9,7 +10,8 @@ from app.redis_client import redis_conn
 
 _fernet = Fernet(settings.ENCRYPTION_KEY.encode())
 
-REFRESH_LOCK_TTL_MS = 30_000  # 30 seconds
+REFRESH_LOCK_TTL_SECONDS = 30
+REFRESH_LOCK_WAIT_SECONDS = 15  # longer than the 10s provider timeout
 
 
 def encrypt_token(plaintext: str) -> str:
@@ -34,17 +36,18 @@ def refresh_integration(integration_id: uuid.UUID, db: Session):
     from app.observability.logging import get_logger
 
     log = get_logger()
-    lock_key = f"refresh_lock:{integration_id}"
-
-    acquired = redis_conn.set(lock_key, "1", px=REFRESH_LOCK_TTL_MS, nx=True)
-    if not acquired:
-        # Another process holds the lock — wait briefly then re-read
-        import time
-        time.sleep(0.5)
-        return db.get(Integration, integration_id)
+    # redis-py stores a random owner token, so release() can't drop a lock another worker now holds
+    lock = redis_conn.lock(
+        f"refresh_lock:{integration_id}",
+        timeout=REFRESH_LOCK_TTL_SECONDS,
+        blocking_timeout=REFRESH_LOCK_WAIT_SECONDS,
+    )
+    if not lock.acquire():
+        raise TimeoutError(f"Timed out waiting for token refresh of integration {integration_id}")
 
     try:
-        integration = db.get(Integration, integration_id)
+        # populate_existing bypasses the session cache, which still holds the pre-lock token
+        integration = db.get(Integration, integration_id, populate_existing=True)
         if integration is None:
             raise ValueError(f"Integration {integration_id} not found")
 
@@ -83,7 +86,10 @@ def refresh_integration(integration_id: uuid.UUID, db: Session):
             db.commit()
         raise
     finally:
-        redis_conn.delete(lock_key)
+        try:
+            lock.release()
+        except LockNotOwnedError:
+            log.warning("token_refresh_lock_expired", integration_id=str(integration_id))
 
 
 def get_valid_access_token(integration, db: Session) -> str:

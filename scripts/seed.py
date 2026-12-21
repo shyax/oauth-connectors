@@ -24,8 +24,8 @@ configure_logging()
 log = get_logger()
 
 TENANTS = [
-    {"id": uuid.UUID("aaaaaaaa-0000-0000-0000-000000000001"), "name": "Acme Corp"},
-    {"id": uuid.UUID("bbbbbbbb-0000-0000-0000-000000000002"), "name": "Globex Inc"},
+    {"id": uuid.UUID("aaaaaaaa-0000-0000-0000-000000000001"), "name": "Acme Corp", "slack_team_id": "T_ACME"},
+    {"id": uuid.UUID("bbbbbbbb-0000-0000-0000-000000000002"), "name": "Globex Inc", "slack_team_id": "T_GLOBEX"},
 ]
 
 FAKE_GOOGLE_ACCESS = "ya29.FAKE_ACCESS_TOKEN_GOOGLE"
@@ -57,6 +57,7 @@ def seed_integrations(db) -> list[Integration]:
             id=uuid.uuid4(),
             tenant_id=tid,
             provider="slack",
+            external_account_id=tenant["slack_team_id"],
             access_token=encrypt_token(FAKE_SLACK_ACCESS),
             refresh_token=None,
             expires_at=None,

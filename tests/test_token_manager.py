@@ -60,7 +60,7 @@ def test_refresh_marks_revoked_on_invalid_grant(expiring_google_integration, moc
     db = MagicMock()
     db.get.return_value = expiring_google_integration
 
-    with patch("app.auth.token_manager.google_refresh", side_effect=ValueError("invalid_grant: token expired")):
+    with patch("app.auth.oauth_google.google_refresh", side_effect=ValueError("invalid_grant: token expired")):
         with pytest.raises(ValueError, match="invalid_grant"):
             from app.auth.token_manager import refresh_integration
             refresh_integration(expiring_google_integration.id, db)
@@ -69,14 +69,10 @@ def test_refresh_marks_revoked_on_invalid_grant(expiring_google_integration, moc
     db.commit.assert_called()
 
 
-def test_refresh_lock_not_acquired_returns_current_integration(expiring_google_integration):
-    db = MagicMock()
-    db.get.return_value = expiring_google_integration
+def test_refresh_raises_when_lock_wait_times_out(expiring_google_integration, mock_redis):
+    # Returning the current token here would hand the caller one that is about to expire
+    from app.auth.token_manager import refresh_integration
+    mock_redis.lock.return_value.acquire.return_value = False
 
-    with patch("app.auth.token_manager.redis_conn") as mock_redis:
-        mock_redis.set.return_value = None  # lock NOT acquired
-        from app.auth.token_manager import refresh_integration
-        result = refresh_integration(expiring_google_integration.id, db)
-
-    # Should return the integration from db.get without calling the provider
-    assert result == expiring_google_integration
+    with pytest.raises(TimeoutError):
+        refresh_integration(expiring_google_integration.id, MagicMock())

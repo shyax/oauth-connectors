@@ -41,12 +41,17 @@ def slack_exchange_code(code: str) -> dict:
     if missing:
         raise ValueError(f"Missing required Slack scopes: {missing}")
 
+    # Webhooks are routed by workspace; org-wide installs have no team.
+    team_id = (data.get("team") or {}).get("id")
+    if not team_id:
+        raise ValueError("Slack did not return a workspace ID")
+
     return {
         "access_token": data["access_token"],
         "refresh_token": None,
         "expires_at": None,  # Slack bot tokens don't expire
         "scopes": list(granted_scopes),
-        "team_id": data.get("team", {}).get("id"),
+        "external_account_id": team_id,
     }
 
 

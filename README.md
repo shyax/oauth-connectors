@@ -1,12 +1,12 @@
 # OAuth Connector Platform
 
-A production-oriented backend that abstracts OAuth 2.0 across providers, manages the full token lifecycle, executes connector actions reliably under real failure conditions, and exposes a unified API layer — all in a multi-tenant architecture.
+A backend that abstracts OAuth 2.0 across providers, manages the full token lifecycle, executes connector actions reliably under real failure conditions, and exposes a unified API layer — all in a multi-tenant architecture.
 
-Built to demonstrate the exact depth of correctness that enterprise connector systems require: token refresh race conditions, idempotent retry budgets that separate rate limits from failures, cursor-based incremental sync, and a provider-agnostic execution engine that scales without touching core infrastructure.
+Built to work through the hard parts of connector systems: token refresh race conditions, idempotent retry budgets that separate rate limits from failures, cursor-based incremental sync, and a provider-agnostic execution engine that scales without touching core infrastructure.
 
 **Stack:** Python · FastAPI · PostgreSQL · Redis · RQ · Docker Compose  
 **Providers implemented:** Google Drive · Slack  
-**Adding a new provider:** one file, zero changes to core
+**Adding a new provider:** two files plus registration
 
 ---
 
@@ -98,7 +98,7 @@ Built to demonstrate the exact depth of correctness that enterprise connector sy
 # 1. Clone and configure
 git clone <repo>
 cp .env.example .env
-# Fill in ENCRYPTION_KEY, GOOGLE_*, SLACK_* in .env
+# Fill in ENCRYPTION_KEY, API_KEYS, GOOGLE_*, SLACK_* in .env (.env.example shows how to generate them)
 # Generate key: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 
 # 2. Start the stack
@@ -113,6 +113,25 @@ docker-compose exec api python scripts/seed.py
 
 API is live at `http://localhost:8000`. Docs at `http://localhost:8000/docs`.
 
+Every tenant endpoint needs an `X-API-Key` header. The key determines the tenant; callers can't choose one.
+
+```bash
+# Returns an authorization_url to open in the browser
+curl -X POST http://localhost:8000/connect/slack -H "X-API-Key: $KEY"
+```
+
+## Testing
+
+```bash
+pip install -r requirements.txt
+pytest
+
+# Also run the integration tests. They truncate every table, so use a throwaway database.
+TEST_DATABASE_URL=postgresql://localhost/oauth_test TEST_REDIS_URL=redis://localhost:6379/15 pytest
+```
+
+The integration tests cover webhook routing between tenants, API key isolation and concurrent token refresh against real Postgres and Redis. CI always runs them.
+
 ---
 
 ## OAuth Lifecycle
@@ -124,9 +143,9 @@ This is the hardest part of any connector system and the part most implementatio
 ```
 Client                     API                    Google
   │                          │                       │
-  │  GET /connect/google     │                       │
+  │  POST /connect/google    │                       │
   │─────────────────────────►│                       │
-  │                          │  redirect (state JWT) │
+  │  {authorization_url}     │                       │
   │◄─────────────────────────│                       │
   │                          │                       │
   │  GET /connect/google/callback?code=...           │
@@ -154,17 +173,22 @@ Slack bot tokens don't expire. `expires_at` is `NULL` and `needs_refresh()` retu
 
 When multiple workers process jobs for the same integration simultaneously, naive implementations cause a token refresh storm: every worker detects expiry and calls the provider in parallel, burning refresh token grants and hitting rate limits.
 
-This implementation uses a Redis `SET NX PX` lock per `integration_id`:
+This implementation uses a Redis lock per `integration_id`:
 
 ```python
-# token_manager.py:39
-acquired = redis_conn.set(lock_key, "1", px=REFRESH_LOCK_TTL_MS, nx=True)
-if not acquired:
-    time.sleep(0.5)
-    return db.get(Integration, integration_id)  # read freshly-refreshed token
+lock = redis_conn.lock(f"refresh_lock:{integration_id}", timeout=30, blocking_timeout=15)
+if not lock.acquire():
+    raise TimeoutError(...)  # the job fails and retries with backoff
+integration = db.get(Integration, integration_id, populate_existing=True)
+if not needs_refresh(integration):
+    return integration  # another worker refreshed it while we waited
 ```
 
-The lock TTL (30s) bounds the worst case: if a worker crashes mid-refresh, the lock expires and the next worker can recover. Inside the lock, we re-check `needs_refresh()` before calling the provider — this is the **check-then-act** pattern that prevents redundant refreshes when multiple callers stack up on the lock.
+The lock TTL (30s) bounds the worst case: if a worker crashes mid-refresh, the lock expires and the next worker can recover. Three details matter:
+
+- **Waiters block until the refresh finishes.** Sleeping for a fixed time and re-reading returns the old token whenever the provider is slow.
+- **The re-check reads from the database.** Without `populate_existing`, SQLAlchemy returns the copy cached in the session, which still looks expired, and every waiter refreshes again.
+- **Only the owner can release the lock.** The lock holds a random token, so a worker that overran the TTL can't release a lock that now belongs to someone else.
 
 ---
 
@@ -267,8 +291,9 @@ Slack → POST /webhooks/slack/events
           ├─ 2. Verify HMAC-SHA256 signature (X-Slack-Signature vs signing secret)
           ├─ 3. Reject if timestamp > 5 minutes old (replay protection)
           ├─ 4. Handle url_verification challenge (synchronous, immediate)
-          ├─ 5. enqueue_once(idempotency_key="webhook:{event_id}")
-          └─ 6. Return HTTP 200 immediately
+          ├─ 5. Find the tenant whose integration owns this team_id (none → drop)
+          ├─ 6. enqueue_once(idempotency_key="webhook:{event_id}")
+          └─ 7. Return HTTP 200 immediately
                    │
                    └─ Worker picks up run_webhook_job async
                         └─ SlackConnector.execute("process_event", payload)
@@ -289,7 +314,7 @@ The signature must be verified against the **raw bytes** of the request body bef
 | Transient exception | Any uncaught exception in job runner | Exponential backoff, max 5 retries |
 | Max retries exceeded | `retry_count >= max_retries` | Status `dead`, written to dead_letter_queue |
 | Duplicate webhook | Same `event_id` arrives twice | idempotency_key blocks re-enqueue |
-| Concurrent refresh | Second worker can't acquire Redis lock | Wait 500ms, read freshly-refreshed token |
+| Concurrent refresh | Second worker can't acquire Redis lock | Wait for the holder, then re-read the token from the database |
 | Worker crash mid-job | RQ job stuck in `started` | RQ heartbeat expires, job re-enqueued automatically |
 | Integration revoked at API call | `token_revoked` in Slack response body | Mark `revoked` inline, fail job without retry |
 
@@ -336,6 +361,7 @@ integrations
   id               UUID PK
   tenant_id        UUID  — strict row-level isolation
   provider         VARCHAR — 'google', 'slack'
+  external_account_id VARCHAR — Slack team_id, unique among active integrations
   access_token     TEXT  — Fernet-encrypted, never logged
   refresh_token    TEXT  — nullable, Fernet-encrypted
   expires_at       TIMESTAMPTZ — NULL for non-expiring (Slack)
@@ -392,7 +418,8 @@ Tokens are never logged. `error_detail` is truncated to 500 characters before pe
 | Token storage | Fernet symmetric encryption (`cryptography` library). Key lives in env, never in code or DB |
 | Token logging | `encrypt_token` / `decrypt_token` are the only call sites — no plaintext ever reaches a logger |
 | Webhook authenticity | HMAC-SHA256 over raw request body + timestamp. Replay window: 5 minutes |
-| Tenant isolation | Every DB query is scoped by `tenant_id`. No cross-tenant joins exist |
+| Tenant authentication | `X-API-Key`, looked up by SHA-256 digest. Only digests are configured, never the keys |
+| Tenant isolation | API queries are scoped by the authenticated `tenant_id`. Webhooks are routed by Slack `team_id`, and a workspace can be active for only one tenant |
 | OAuth state forgery | State token stored in Redis with 10-minute TTL, deleted on first use (one-time token) |
 | Refresh token exposure | Only decrypted inside `token_manager.py`, passed directly to the provider HTTP call |
 
@@ -436,5 +463,5 @@ app/
 ├── db.py                     # SQLAlchemy engine, session, db_session() context manager
 └── main.py                   # FastAPI app factory, correlation middleware
 alembic/
-└── versions/0001_initial_schema.py
+└── versions/
 ```
